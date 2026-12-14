@@ -106,7 +106,21 @@ Three portal types, switchable from the dashboard:
 - AR9271-based USB WiFi adapter (TP-Link TL-WN722N v1 or similar)
 - Laptop with ethernet port and internet sharing capability
 
-### Install
+### What's in this repo
+
+This repository holds the **PiNAPPLE control plane** — the Flask dashboard
+(`app.py`, `extensions.py`, `ext_helpers.py`), the captive-portal templates
+(`portal/`), and the credential handler (`portal_handler.py`).
+
+The **system integration layer** — hostapd/dnsmasq/nginx configs, the
+`pinapple-*` helper scripts, the attack helpers (`pinapple-deauth`,
+`pinapple-handshake`, `pinapple-beacon-flood`, etc.) and the systemd units —
+is provisioned on the Pi separately and is **not yet included here**. The
+dashboard shells out to those scripts, so the attack tabs are inert until they
+exist on the host. (An `install.sh` that wires all of this up is on the
+[roadmap](#roadmap).)
+
+### Run the dashboard
 
 ```bash
 # SSH into your Pi
@@ -116,23 +130,32 @@ ssh admin@[pi-ip]
 git clone https://github.com/Doge128/PiNAPPLE.git /opt/pinapple
 cd /opt/pinapple
 
-# Run the installer
-sudo bash install.sh
+# Install Python dependencies
+pip install -r requirements.txt
+
+# Start the dashboard (root needed for interface + service control)
+sudo python3 app.py
 ```
 
-The installer handles everything: package installation, service configuration, iptables rules, and systemd setup.
+Then hit `http://[pi-ip]:8080` from your browser.
 
-### Verify
+**First run:** you'll be forced to set a dashboard password before anything is
+reachable — the default `admin/pinapple` login only gets you to the setup
+screen.
+
+**Binding:** the dashboard listens on all interfaces by default, which includes
+`wlan0` (the rogue AP). To keep it off the client network, bind it to your
+management IP:
 
 ```bash
-pinapple-status
+sudo PINAPPLE_BIND=10.42.0.1 python3 app.py   # or your eth0 address
 ```
-
-Then hit `http://[pi-ip]:8080` from your browser. Default dashboard login: `admin / pinapple` (change this immediately in Settings).
 
 ---
 
 ## Helper Scripts
+
+> These live on the Pi under `/usr/local/bin/` and are **not included in this repo** (see [What's in this repo](#whats-in-this-repo)).
 
 | Script | Description |
 |---|---|
@@ -155,6 +178,8 @@ Then hit `http://[pi-ip]:8080` from your browser. Default dashboard login: `admi
 ---
 
 ## Systemd Services
+
+> Unit files live on the Pi under `/etc/systemd/system/` and are **not included in this repo** (see [What's in this repo](#whats-in-this-repo)).
 
 All services auto-start on boot in dependency order:
 
@@ -183,6 +208,7 @@ Building this taught me more about WiFi security in one night than months of rea
 
 ## Roadmap
 
+- [ ] Packaged installer (`install.sh`) + bundled helper scripts and systemd units
 - [ ] KARMA attack support (hostapd-wpe)
 - [ ] Evil twin automation
 - [ ] HackRF spectrum analysis integration

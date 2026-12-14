@@ -47,14 +47,21 @@ def load_config():
         'username': 'admin',
         'password_hash': generate_password_hash('pinapple'),
         'portal_type': 'creds',
-        'mac_randomize': True
+        'mac_randomize': True,
+        'must_change_password': True,
     }
     try:
         with open(CONFIG_FILE) as f:
             cfg = json.load(f)
+            had_flag = 'must_change_password' in cfg
             for k, v in defaults.items():
                 if k not in cfg:
                     cfg[k] = v
+            # Existing installs that lack the flag: only force a change if the
+            # built-in admin/pinapple credentials still work, so we never nag
+            # someone who already set their own password.
+            if not had_flag:
+                cfg['must_change_password'] = _using_default_creds(cfg)
             _cfg_cache = cfg
             return cfg
     except FileNotFoundError:
@@ -94,6 +101,14 @@ def _csrf_ok():
     # No Origin/Referer on an unsafe method: block to be safe.
     return False
 
+def _using_default_creds(cfg):
+    """True while the shipped admin/pinapple login still works."""
+    try:
+        return (cfg.get('username') == 'admin'
+                and check_password_hash(cfg['password_hash'], 'pinapple'))
+    except Exception:
+        return False
+
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -105,6 +120,12 @@ def require_auth(f):
                           {'WWW-Authenticate': 'Basic realm="PiNAPPLE"'})
         if not _csrf_ok():
             return Response('Cross-site request blocked', 403)
+        # Force the operator off the default password before anything else is
+        # reachable — the dashboard can be exposed to the rogue-AP network.
+        if cfg.get('must_change_password') and request.endpoint != 'force_setup':
+            if request.method in ('GET', 'HEAD'):
+                return redirect('/setup')
+            return Response('Set a new dashboard password first (open /setup).', 403)
         return f(*args, **kwargs)
     return decorated
 
@@ -298,6 +319,53 @@ def page(title, content, active='', js=''):
     if active in m:
         acts[m[active]] = 'active'
     return BASE.format(title=title, css=CSS, nav=NAV.format(**acts), content=content, js=js)
+
+@app.route('/setup', methods=['GET', 'POST'])
+@require_auth
+def force_setup():
+    msg = ''
+    if request.method == 'POST':
+        cfg = load_config()
+        pw = request.form.get('new_password', '')
+        pw2 = request.form.get('confirm_password', '')
+        if pw != pw2:
+            msg = 'Passwords do not match.'
+        elif len(pw) < 8:
+            msg = 'Password must be at least 8 characters.'
+        elif pw == 'pinapple':
+            msg = 'Choose something other than the default password.'
+        else:
+            cfg['password_hash'] = generate_password_hash(pw)
+            cfg['must_change_password'] = False
+            save_config(cfg)
+            return redirect('/')
+    err = ('<div style="background:rgba(255,71,87,0.12);border-left:3px solid var(--danger);'
+           'padding:10px 14px;border-radius:0 6px 6px 0;margin-bottom:16px;font-size:0.85rem">'
+           + h(msg) + '</div>') if msg else ''
+    body = ("""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>PiNAPPLE &mdash; First-Run Setup</title>{css}</head>
+<body style="display:flex;align-items:center;justify-content:center">
+<div class="card" style="width:100%;max-width:420px">
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
+    <div class="logo-icon">&#127821;</div>
+    <div><div class="logo-text">PiNAPPLE</div>
+    <div class="logo-sub">First-run security setup</div></div>
+  </div>
+  <p style="color:var(--dim);font-size:0.85rem;margin:12px 0 20px;line-height:1.6">
+    You're still on the default <code>admin/pinapple</code> login. Set a new
+    dashboard password before continuing &mdash; this dashboard can be reachable
+    from the rogue-AP network.</p>
+  {err}
+  <form method="POST">
+    <div class="fg" style="margin-bottom:12px"><label>New Password</label>
+      <input type="password" name="new_password" placeholder="Min 8 characters" required autofocus></div>
+    <div class="fg" style="margin-bottom:18px"><label>Confirm Password</label>
+      <input type="password" name="confirm_password" placeholder="Re-enter password" required></div>
+    <button type="submit" class="btn btn-acc" style="width:100%">Set Password &amp; Continue</button>
+  </form>
+</div></body></html>""").format(css=CSS, err=err)
+    return body
 
 @app.route('/')
 @require_auth
@@ -670,12 +738,15 @@ def settings_page():
                 msg = '<span style="color:var(--grn)">Portal set to {}</span>'.format(pt)
         elif action == 'password':
             pw = request.form.get('new_password','')
-            if len(pw) >= 6:
+            if pw == 'pinapple':
+                msg = '<span style="color:var(--red)">Choose something other than the default password.</span>'
+            elif len(pw) >= 8:
                 cfg['password_hash'] = generate_password_hash(pw)
+                cfg['must_change_password'] = False
                 save_config(cfg)
                 msg = '<span style="color:var(--grn)">Password updated.</span>'
             else:
-                msg = '<span style="color:var(--red)">Password must be at least 6 chars.</span>'
+                msg = '<span style="color:var(--red)">Password must be at least 8 chars.</span>'
 
     portals = [('creds','Credentials Phish','Email + password'),
                ('hotel','Hotel Portal','Room + last name'),
@@ -703,7 +774,7 @@ def settings_page():
 <form method="POST"><input type="hidden" name="action" value="password">
 <div class="fg" style="margin-bottom:16px">
   <label>New Dashboard Password</label>
-  <input type="password" name="new_password" placeholder="Min 6 characters">
+  <input type="password" name="new_password" placeholder="Min 8 characters">
 </div>
 <button type="submit" class="btn btn-acc">Change Password</button>
 </form></div></div></div>""".format(mn=mn, popts=popts)
