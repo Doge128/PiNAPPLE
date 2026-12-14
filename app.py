@@ -4,11 +4,29 @@ import os, json, re, subprocess, csv, io, datetime, glob, threading, uuid
 from functools import wraps
 from flask import Flask, request, jsonify, redirect, Response
 from werkzeug.security import check_password_hash, generate_password_hash
+from markupsafe import escape
 from ext_helpers import _kill_proc, _proc_running
 
 app = Flask(__name__)
 
 _cfg_cache = None
+
+
+def h(s):
+    """HTML-escape any value for safe insertion into server-rendered markup.
+
+    Attacker-controlled data (DHCP hostnames, broadcast SSIDs, probe requests,
+    captured credentials) flows into the dashboard. Without escaping, a nearby
+    device can inject script that runs in the authenticated operator session.
+    """
+    return str(escape('' if s is None else s))
+
+
+_MAC_RE = re.compile(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
+
+def _valid_mac(mac):
+    """Accept a colon-separated MAC, allowing the broadcast address."""
+    return bool(_MAC_RE.match((mac or '').strip()))
 
 CONFIG_FILE = '/etc/pinapple/config.json'
 CREDS_LOG = '/var/log/pinapple/creds.log'
@@ -39,7 +57,13 @@ def load_config():
                     cfg[k] = v
             _cfg_cache = cfg
             return cfg
-    except:
+    except FileNotFoundError:
+        _cfg_cache = defaults
+        return defaults
+    except Exception as e:
+        # Corrupt/unreadable config must NOT silently reset auth to the
+        # default admin/pinapple — that is a security downgrade. Surface it.
+        print("[ERROR] config load failed, using in-memory defaults:", e)
         _cfg_cache = defaults
         return defaults
 
@@ -50,6 +74,26 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
     _cfg_cache = cfg
 
+def _csrf_ok():
+    """Reject cross-site state-changing requests.
+
+    Basic-auth creds are replayed automatically by the browser, so a page on
+    a victim device joined to the rogue AP could otherwise drive the attack
+    APIs. Same-origin requests carry an Origin/Referer matching our host;
+    cross-origin ones do not.
+    """
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return True
+    origin = request.headers.get('Origin')
+    if origin:
+        return origin.split('://', 1)[-1] == request.host
+    referer = request.headers.get('Referer')
+    if referer:
+        ref_host = referer.split('://', 1)[-1].split('/', 1)[0]
+        return ref_host == request.host
+    # No Origin/Referer on an unsafe method: block to be safe.
+    return False
+
 def require_auth(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -59,6 +103,8 @@ def require_auth(f):
            not check_password_hash(cfg['password_hash'], auth.password):
             return Response('Authentication required', 401,
                           {'WWW-Authenticate': 'Basic realm="PiNAPPLE"'})
+        if not _csrf_ok():
+            return Response('Cross-site request blocked', 403)
         return f(*args, **kwargs)
     return decorated
 
@@ -82,7 +128,7 @@ def get_clients():
                         'mac': parts[1], 'ip': parts[2],
                         'hostname': parts[3] if parts[3] != '*' else 'unknown'
                     })
-    except:
+    except Exception:
         pass
     return clients
 
@@ -90,7 +136,7 @@ def get_recon():
     try:
         with open(SCAN_JSON) as f:
             return json.load(f)
-    except:
+    except Exception:
         return []
 
 def get_creds():
@@ -100,9 +146,9 @@ def get_creds():
             for line in f:
                 try:
                     entries.append(json.loads(line.strip()))
-                except:
+                except Exception:
                     pass
-    except:
+    except Exception:
         pass
     return entries
 
@@ -115,11 +161,18 @@ def read_hostapd_conf():
                 if '=' in line and not line.startswith('#'):
                     k, v = line.split('=', 1)
                     cfg[k.strip()] = v.strip()
-    except:
+    except Exception:
         pass
     return cfg
 
 def write_hostapd_conf(ssid, channel, mode):
+    # Strip anything that could inject extra hostapd directives via newlines,
+    # then cap at the 32-byte SSID limit.
+    ssid = re.sub(r'[\r\n]', '', str(ssid))[:32]
+    try:
+        channel = max(1, min(int(channel), 14))
+    except (TypeError, ValueError):
+        channel = 6
     pwd_line = ''
     if mode == 'wpa2':
         pwd_line = '\nwpa=2\nwpa_passphrase=pinapple123\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP'
@@ -229,6 +282,7 @@ BASE = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
 <span style="font-size:0.75rem;color:var(--dim)" id="clk"></span></div>
 <div class="content">{content}</div></main>
 <script>
+function esc(s){{const d=document.createElement('div');d.textContent=(s==null?'':String(s));return d.innerHTML;}}
 function uc(){{document.getElementById('clk').textContent=new Date().toLocaleString();}}
 setInterval(uc,1000);uc();
 async function api(url,method,body){{
@@ -299,15 +353,15 @@ def overview():
 <tr><td>wlan1</td><td>&mdash;</td><td><span class="badge {mnb}">{mns}</span></td></tr>
 </table></div>
 </div></div>""".format(
-        ap_d=sdot(ap_ok), ap_t=stxt(ap_ok), ssid=ssid,
+        ap_d=sdot(ap_ok), ap_t=stxt(ap_ok), ssid=h(ssid),
         dh_d=sdot(dhcp_ok), dh_t=stxt(dhcp_ok),
         ng_d=sdot(ng_ok), ng_t=stxt(ng_ok),
         mn_d=sdot(mon_ok), mn_t=stxt(mon_ok),
-        cc=len(clients), up=uptime, ip=eth_ip,
+        cc=len(clients), up=h(uptime), ip=h(eth_ip),
         ic='ton' if i_on else 'toff', it='ON' if i_on else 'OFF',
         dc='ton' if d_on else 'toff', dt='ON' if d_on else 'OFF',
         pc='ton' if p_on else 'toff', pt='ON' if p_on else 'OFF',
-        eip=eth_ip,
+        eip=h(eth_ip),
         apb='bg' if ap_ok else 'br', aps='AP' if ap_ok else 'DOWN',
         mnb='bb' if mon_ok else 'br', mns='MONITOR' if mon_ok else 'DOWN')
 
@@ -365,7 +419,7 @@ def api_toggle(feature):
                 open(FLAG_INTERNET, 'w').close()
             else:
                 try: os.remove(FLAG_INTERNET)
-                except: pass
+                except Exception: pass
         elif feature == 'dns-hijack':
             hc = '/etc/pinapple/dnsmasq-hijack.conf'
             if action == 'on':
@@ -374,7 +428,7 @@ def api_toggle(feature):
             else:
                 with open(hc, 'w') as f: f.write('# DNS hijack disabled\n')
                 try: os.remove(FLAG_DNS)
-                except: pass
+                except Exception: pass
             subprocess.run(['systemctl', 'restart', 'pinapple-dhcp'])
         elif feature == 'portal-redirect':
             subprocess.run(['/usr/local/bin/pinapple-portal', action], check=True)
@@ -389,7 +443,7 @@ def api_toggle(feature):
 def clients_page():
     clients = get_clients()
     rows = ''.join('<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>'.format(
-        c['mac'], c['ip'], c['hostname'], c['expires']) for c in clients)
+        h(c['mac']), h(c['ip']), h(c['hostname']), h(c['expires'])) for c in clients)
     if not rows:
         rows = '<tr><td colspan="4" style="text-align:center;color:var(--dim)">No clients</td></tr>'
     c = """<div class="sh"><span class="st">Connected Clients ({})</span>
@@ -401,7 +455,7 @@ async function rc(){
   const r=await fetch('/api/clients');const d=await r.json();
   const t=document.getElementById('ct');
   if(!d.length){t.innerHTML='<tr><td colspan="4" style="text-align:center;color:var(--dim)">No clients</td></tr>';return;}
-  t.innerHTML=d.map(c=>'<tr><td><code>'+c.mac+'</code></td><td>'+c.ip+'</td><td>'+c.hostname+'</td><td>'+c.expires+'</td></tr>').join('');
+  t.innerHTML=d.map(c=>'<tr><td><code>'+esc(c.mac)+'</code></td><td>'+esc(c.ip)+'</td><td>'+esc(c.hostname)+'</td><td>'+esc(c.expires)+'</td></tr>').join('');
 }
 setInterval(rc,10000);
 </script>"""
@@ -418,10 +472,10 @@ def recon_page():
     networks = get_recon()
     def eb(enc):
         m = {'Open':'br','WEP':'bw','WPA':'bb','WPA2':'bg'}
-        return '<span class="badge {}">{}</span>'.format(m.get(enc,'bb'), enc)
+        return '<span class="badge {}">{}</span>'.format(m.get(enc,'bb'), h(enc))
     rows = ''.join('<tr><td>{}</td><td><code style="font-size:0.75rem">{}</code></td><td>{}</td><td>{} dBm</td><td>{}</td><td style="font-size:0.75rem;color:var(--dim)">{}</td></tr>'.format(
-        n.get('ssid','') or '&lt;hidden&gt;', n.get('bssid',''), n.get('channel',0),
-        n.get('signal',0), eb(n.get('encryption','Open')), n.get('first_seen',''))
+        h(n.get('ssid','')) or '&lt;hidden&gt;', h(n.get('bssid','')), h(n.get('channel',0)),
+        h(n.get('signal',0)), eb(n.get('encryption','Open')), h(n.get('first_seen','')))
         for n in sorted(networks, key=lambda x: x.get('signal',0), reverse=True))
     if not rows:
         rows = '<tr><td colspan="6" style="text-align:center;color:var(--dim)">Scanning...</td></tr>'
@@ -435,7 +489,7 @@ async function rr(){
   const mc={Open:'br',WEP:'bw',WPA:'bb',WPA2:'bg'};
   const t=document.getElementById('rt');
   if(!d.length){t.innerHTML='<tr><td colspan="6" style="text-align:center;color:var(--dim)">Scanning...</td></tr>';return;}
-  t.innerHTML=[...d].sort((a,b)=>b.signal-a.signal).map(n=>'<tr><td>'+(n.ssid||'&lt;hidden&gt;')+'</td><td><code style="font-size:0.75rem">'+(n.bssid||'')+'</code></td><td>'+(n.channel||0)+'</td><td>'+(n.signal||0)+' dBm</td><td><span class="badge '+(mc[n.encryption]||'bb')+'">'+(n.encryption||'?')+'</span></td><td style="font-size:0.75rem;color:var(--dim)">'+(n.first_seen||'')+'</td></tr>').join('');
+  t.innerHTML=[...d].sort((a,b)=>b.signal-a.signal).map(n=>'<tr><td>'+(n.ssid?esc(n.ssid):'&lt;hidden&gt;')+'</td><td><code style="font-size:0.75rem">'+esc(n.bssid||'')+'</code></td><td>'+esc(n.channel||0)+'</td><td>'+esc(n.signal||0)+' dBm</td><td><span class="badge '+(mc[n.encryption]||'bb')+'">'+esc(n.encryption||'?')+'</span></td><td style="font-size:0.75rem;color:var(--dim)">'+esc(n.first_seen||'')+'</td></tr>').join('');
 }
 setInterval(rr,30000);
 </script>"""
@@ -451,10 +505,10 @@ def api_recon():
 def creds_page():
     entries = get_creds()
     def fd(e):
-        return ', '.join('{}:{}'.format(k,v) for k,v in e.get('data',{}).items())
+        return ', '.join('{}:{}'.format(h(k),h(v)) for k,v in e.get('data',{}).items())
     rows = ''.join('<tr><td style="font-size:0.75rem">{}</td><td>{}</td><td><code style="font-size:0.75rem">{}</code></td><td><span class="badge bb">{}</span></td><td style="font-size:0.8rem">{}</td></tr>'.format(
-        e.get('timestamp',''), e.get('client_ip',''), e.get('client_mac',''),
-        e.get('portal_type',''), fd(e)) for e in entries)
+        h(e.get('timestamp','')), h(e.get('client_ip','')), h(e.get('client_mac','')),
+        h(e.get('portal_type','')), fd(e)) for e in entries)
     if not rows:
         rows = '<tr><td colspan="5" style="text-align:center;color:var(--dim)">No credentials captured yet</td></tr>'
     c = """<div class="sh"><span class="st">Captured Credentials ({})</span>
@@ -486,13 +540,16 @@ def ap_control():
         action = request.form.get('action')
         if action == 'start':
             r = subprocess.run(['systemctl','start','pinapple-ap'], capture_output=True, text=True)
-            msg = '<span style="color:var(--grn)">AP started.</span>' if r.returncode == 0 else '<span style="color:var(--red)">Error: {}</span>'.format(r.stderr)
+            msg = '<span style="color:var(--grn)">AP started.</span>' if r.returncode == 0 else '<span style="color:var(--red)">Error: {}</span>'.format(h(r.stderr))
         elif action == 'stop':
             r = subprocess.run(['systemctl','stop','pinapple-ap'], capture_output=True, text=True)
-            msg = '<span style="color:var(--warn)">AP stopped.</span>' if r.returncode == 0 else '<span style="color:var(--red)">Error: {}</span>'.format(r.stderr)
+            msg = '<span style="color:var(--warn)">AP stopped.</span>' if r.returncode == 0 else '<span style="color:var(--red)">Error: {}</span>'.format(h(r.stderr))
         elif action == 'config':
             ssid = request.form.get('ssid','PiNAPPLE')[:32]
-            channel = int(request.form.get('channel',6))
+            try:
+                channel = int(request.form.get('channel',6))
+            except (TypeError, ValueError):
+                channel = 6
             mode = request.form.get('mode','open')
             txpower = request.form.get('txpower','medium')
             write_hostapd_conf(ssid, channel, mode)
@@ -504,7 +561,7 @@ def ap_control():
     try:
         with open(HOSTAPD_CONF) as f:
             raw = f.read()
-    except:
+    except Exception:
         raw = '# not found'
 
     opts = ''.join('<option value="{}" {}>{}</option>'.format(
@@ -541,7 +598,7 @@ def ap_control():
   <span class="badge {apb}">{aps}</span></div>
 <div class="card"><div class="card-title">hostapd.conf</div>
 <pre style="font-size:0.75rem;color:var(--dim);margin-top:8px;line-height:1.6;overflow-x:auto">{raw}</pre>
-</div></div></div>""".format(mn=mn, ssid=cfg.get('ssid','PiNAPPLE'), opts=opts, raw=raw,
+</div></div></div>""".format(mn=mn, ssid=h(cfg.get('ssid','PiNAPPLE')), opts=opts, raw=h(raw),
                               apb='bg' if ap_run else 'br', aps='Running' if ap_run else 'Stopped')
     return page('AP Control', c, 'ap')
 
@@ -589,7 +646,7 @@ def api_logs():
         try:
             r = subprocess.run(['tail','-n','50',fp], capture_output=True, text=True)
             lines.extend(r.stdout.splitlines())
-        except:
+        except Exception:
             pass
     return jsonify({'lines': lines[-100:]})
 
@@ -651,7 +708,7 @@ def settings_page():
 <button type="submit" class="btn btn-acc">Change Password</button>
 </form></div></div></div>""".format(mn=mn, popts=popts)
     c += '<div style="margin-top:24px"><div class="sh"><span class="st">Evil Portal Test</span><span style="font-size:0.75rem;color:var(--dim)">Preview and verify your active captive portal</span></div><div style="display:grid;grid-template-columns:1.2fr 0.8fr;gap:16px"><div class="card" style="padding:0;overflow:hidden"><div style="padding:14px 16px;border-bottom:1px solid var(--bdr);display:flex;align-items:center;justify-content:space-between"><span class="card-title" style="margin:0">Live Preview (10.0.0.1)</span><div style="display:flex;gap:8px"><button class="btn btn-outline" style="padding:4px 10px;font-size:0.75rem" onclick="document.getElementById(\'pf\').src=\'http://10.0.0.1/?r=\'+Date.now()">&#8635; Reload</button><a href="http://10.0.0.1/" target="_blank" class="btn btn-outline" style="padding:4px 10px;font-size:0.75rem">&#8599; Open</a></div></div><iframe id="pf" src="http://10.0.0.1/" width="100%" height="360" style="border:none;display:block;background:#fff"></iframe></div><div class="card"><div class="card-title">Submit Test Credentials</div><p style="font-size:0.78rem;color:var(--dim);margin:8px 0 14px;line-height:1.6">Send fake data through the portal to verify credential capture is working.</p><div class="fg" style="margin-bottom:10px"><label>Test Email</label><input id="pt-email" value="test@example.com"></div><div class="fg" style="margin-bottom:14px"><label>Test Password</label><input id="pt-pw" value="TestPassword123"></div><button class="btn btn-acc" onclick="ptSubmit()" style="margin-bottom:12px;width:100%">Submit Test Entry</button><div id="pt-msg" style="font-size:0.8rem;color:var(--acc);margin-bottom:12px"></div><div class="card-title">Last 5 Captures</div><div id="pt-creds" style="margin-top:8px;font-size:0.78rem"></div></div></div></div>'
-    return page('Settings', c, 'settings', '<script>async function ptSubmit(){const email=document.getElementById(\'pt-email\').value;const pw=document.getElementById(\'pt-pw\').value;const msg=document.getElementById(\'pt-msg\');msg.textContent=\'Submitting...\';try{const fd=new FormData();fd.append(\'email\',email);fd.append(\'password\',pw);await fetch(\'http://10.0.0.1/post\',{method:\'POST\',body:fd,mode:\'no-cors\'});msg.textContent=\'Sent! Check captures below.\';msg.style.color=\'var(--grn)\';setTimeout(loadCaptures,1000);}catch(e){msg.textContent=\'Sent (no-cors - check /creds page)\';msg.style.color=\'var(--warn)\';}}async function loadCaptures(){const r=await(await fetch(\'/api/creds\')).json();const box=document.getElementById(\'pt-creds\');if(!r.length){box.innerHTML=\'<span style="color:var(--dim)">No captures yet.</span>\';return;}box.innerHTML=r.slice(-5).reverse().map(c=>\'<div style="padding:6px 0;border-bottom:1px solid var(--bdr)">\'+\'<span style="color:var(--dim);font-size:0.7rem">\'+c.timestamp+\'</span><br>\'+\'<span style="color:var(--acc)">\'+JSON.stringify(c.data)+\'</span></div>\').join(\'\');}loadCaptures();</script>')
+    return page('Settings', c, 'settings', '<script>async function ptSubmit(){const email=document.getElementById(\'pt-email\').value;const pw=document.getElementById(\'pt-pw\').value;const msg=document.getElementById(\'pt-msg\');msg.textContent=\'Submitting...\';try{const fd=new FormData();fd.append(\'email\',email);fd.append(\'password\',pw);await fetch(\'http://10.0.0.1/portal/submit\',{method:\'POST\',body:fd,mode:\'no-cors\'});msg.textContent=\'Sent! Check captures below.\';msg.style.color=\'var(--grn)\';setTimeout(loadCaptures,1000);}catch(e){msg.textContent=\'Sent (no-cors - check /creds page)\';msg.style.color=\'var(--warn)\';}}async function loadCaptures(){const r=await(await fetch(\'/api/creds\')).json();const box=document.getElementById(\'pt-creds\');if(!r.length){box.innerHTML=\'<span style="color:var(--dim)">No captures yet.</span>\';return;}box.innerHTML=r.slice(-5).reverse().map(c=>\'<div style="padding:6px 0;border-bottom:1px solid var(--bdr)">\'+\'<span style="color:var(--dim);font-size:0.7rem">\'+esc(c.timestamp)+\'</span><br>\'+\'<span style="color:var(--acc)">\'+esc(JSON.stringify(c.data))+\'</span></div>\').join(\'\');}loadCaptures();</script>')
 
 
 # ============================================================
@@ -673,8 +730,8 @@ def get_probes():
         with open(PROBES_LOG) as f:
             for line in f:
                 try: out.append(json.loads(line.strip()))
-                except: pass
-    except: pass
+                except Exception: pass
+    except Exception: pass
     return out
 
 def get_tracker():
@@ -683,8 +740,8 @@ def get_tracker():
         with open(TRACKER_LOG) as f:
             for line in f:
                 try: out.append(json.loads(line.strip()))
-                except: pass
-    except: pass
+                except Exception: pass
+    except Exception: pass
     return sorted(out, key=lambda x: x.get('last_seen',''), reverse=True)
 
 # ---- API ----
@@ -705,9 +762,16 @@ def api_deauth():
     d = request.json or {}
     bssid  = d.get('bssid','').strip()
     client = d.get('client','FF:FF:FF:FF:FF:FF').strip() or 'FF:FF:FF:FF:FF:FF'
-    count  = int(d.get('count', 64))
+    try:
+        count = int(d.get('count', 64))
+    except (TypeError, ValueError):
+        count = 64
     if not bssid:
         return jsonify({'ok': False, 'error': 'bssid required'})
+    if not _valid_mac(bssid):
+        return jsonify({'ok': False, 'error': 'invalid bssid'})
+    if not _valid_mac(client):
+        return jsonify({'ok': False, 'error': 'invalid client mac'})
     count = max(1, min(count, 500))
     try:
         r = subprocess.run(
@@ -725,12 +789,24 @@ def api_deauth():
 def api_handshake_start():
     d = request.json or {}
     bssid   = d.get('bssid','').strip()
-    channel = str(d.get('channel', 6))
+    try:
+        channel = str(max(1, min(int(d.get('channel', 6)), 14)))
+    except (TypeError, ValueError):
+        channel = '6'
     client  = d.get('client','FF:FF:FF:FF:FF:FF').strip() or 'FF:FF:FF:FF:FF:FF'
     if not bssid:
         return jsonify({'ok': False, 'error': 'bssid required'})
+    if not _valid_mac(bssid):
+        return jsonify({'ok': False, 'error': 'invalid bssid'})
+    if not _valid_mac(client):
+        return jsonify({'ok': False, 'error': 'invalid client mac'})
     job_id = uuid.uuid4().hex[:8]
     pcap_path = f'{PCAP_DIR}/hs_{job_id}.pcap'
+    # Evict oldest finished jobs so the in-memory store can't grow forever.
+    if len(_hs_jobs) >= 50:
+        for old in [k for k, v in list(_hs_jobs.items())
+                    if v.get('status') != 'running'][:len(_hs_jobs) - 49]:
+            _hs_jobs.pop(old, None)
     _hs_jobs[job_id] = {'status': 'running', 'output': '', 'pcap': None}
 
     def run():
@@ -775,9 +851,12 @@ def api_beacon_start():
     # Write ssids file
     with open(BEACON_SSIDS, 'w') as f:
         f.write('\n'.join(ssids[:50]))
+    # Redirect output to a log file, never an unread PIPE: a long-running child
+    # whose PIPE fills (~64KB) blocks forever with nobody draining it.
+    log = open(os.path.join(LOG_DIR, 'beacon-flood.log'), 'ab')
     proc = subprocess.Popen(
         ['python3', '/usr/local/bin/pinapple-beacon-flood', BEACON_SSIDS, 'wlan1'],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        stdout=log, stderr=subprocess.STDOUT)
     _beacon_proc[0] = proc
     with open(BEACON_PID, 'w') as f:
         f.write(str(proc.pid))
@@ -797,7 +876,7 @@ def api_beacon_status():
     try:
         with open(BEACON_SSIDS) as f:
             ssids = [l.strip() for l in f if l.strip()]
-    except: pass
+    except Exception: pass
     return jsonify({'running': running, 'pid': pid, 'ssids': ssids})
 
 @app.route('/api/wlan1/pcap/<filename>')
@@ -825,7 +904,7 @@ def wlan1_page():
     # Build network options for deauth dropdown
     net_opts = '<option value="">-- manual entry --</option>' + \
         ''.join('<option value="{b}">{s} ({b})</option>'.format(
-            b=n.get('bssid',''), s=n.get('ssid','?') or n.get('bssid',''))
+            b=h(n.get('bssid','')), s=h(n.get('ssid','?') or n.get('bssid','')))
             for n in sorted(networks, key=lambda x: x.get('signal',0), reverse=True)
             if n.get('bssid'))
 
@@ -836,9 +915,9 @@ def wlan1_page():
         '<td style="font-size:0.75rem;color:var(--dim)">{first}</td>'
         '<td style="font-size:0.75rem;color:var(--dim)">{last}</td>'
         '<td style="text-align:center">{cnt}</td></tr>'.format(
-            mac=p.get('mac',''), ssid=p.get('ssid',''),
-            first=p.get('first_seen',''), last=p.get('last_seen',''),
-            cnt=p.get('count',1))
+            mac=h(p.get('mac','')), ssid=h(p.get('ssid','')),
+            first=h(p.get('first_seen','')), last=h(p.get('last_seen','')),
+            cnt=h(p.get('count',1)))
         for p in sorted(probes, key=lambda x: x.get('last_seen',''), reverse=True)
     ) or '<tr><td colspan="5" style="text-align:center;color:var(--dim)">No probes captured yet — scanning wlan1...</td></tr>'
 
@@ -846,7 +925,7 @@ def wlan1_page():
     def pt_badges(pt_dict):
         colors = {'probe-req':'bb','beacon':'bg','data':'bw','deauth':'br','mgmt':'','assoc-req':'bb'}
         return ' '.join('<span class="badge {}">{}</span>'.format(
-            colors.get(k,''), k) for k,v in sorted(pt_dict.items(), key=lambda x: -x[1])[:4])
+            colors.get(k,''), h(k)) for k,v in sorted(pt_dict.items(), key=lambda x: -x[1])[:4])
 
     tracker_rows = ''.join(
         '<tr><td><code style="font-size:0.75rem">{mac}</code></td>'
@@ -855,11 +934,11 @@ def wlan1_page():
         '<td>{types}</td>'
         '<td style="font-size:0.75rem;color:var(--acc)">{ssids}</td>'
         '<td style="text-align:center">{cnt}</td></tr>'.format(
-            mac=t.get('mac',''),
-            first=t.get('first_seen',''), last=t.get('last_seen',''),
+            mac=h(t.get('mac','')),
+            first=h(t.get('first_seen','')), last=h(t.get('last_seen','')),
             types=pt_badges(t.get('packet_types',{})),
-            ssids=', '.join(t.get('ssids',[])[:3]),
-            cnt=t.get('count',0))
+            ssids=', '.join(h(s) for s in t.get('ssids',[])[:3]),
+            cnt=h(t.get('count',0)))
         for t in tracker[:100]
     ) or '<tr><td colspan="6" style="text-align:center;color:var(--dim)">No devices seen yet — monitoring wlan1...</td></tr>'
 
@@ -1222,7 +1301,7 @@ async function refreshProbes() {
     t.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--dim)">No probes yet</td></tr>';
     return;
   }
-  t.innerHTML = data.map(p => '<tr><td><code style="font-size:0.75rem">'+p.mac+'</code></td><td><strong>'+p.ssid+'</strong></td><td style="font-size:0.75rem;color:var(--dim)">'+p.first_seen+'</td><td style="font-size:0.75rem;color:var(--dim)">'+p.last_seen+'</td><td style="text-align:center">'+p.count+'</td></tr>').join('');
+  t.innerHTML = data.map(p => '<tr><td><code style="font-size:0.75rem">'+esc(p.mac)+'</code></td><td><strong>'+esc(p.ssid)+'</strong></td><td style="font-size:0.75rem;color:var(--dim)">'+esc(p.first_seen)+'</td><td style="font-size:0.75rem;color:var(--dim)">'+esc(p.last_seen)+'</td><td style="text-align:center">'+esc(p.count)+'</td></tr>').join('');
 }
 setInterval(refreshProbes, 5000);
 
@@ -1238,8 +1317,8 @@ async function refreshTracker() {
   }
   t.innerHTML = data.slice(0,100).map(d => {
     const types = Object.entries(d.packet_types||{}).sort((a,b)=>b[1]-a[1]).slice(0,4)
-      .map(([k])=>'<span class="badge '+(ptColors[k]||'')+'">'+k+'</span>').join(' ');
-    return '<tr><td><code style="font-size:0.75rem">'+d.mac+'</code></td><td style="font-size:0.75rem;color:var(--dim)">'+d.first_seen+'</td><td style="font-size:0.75rem;color:var(--dim)">'+d.last_seen+'</td><td>'+types+'</td><td style="font-size:0.75rem;color:var(--acc)">'+(d.ssids||[]).slice(0,3).join(', ')+'</td><td style="text-align:center">'+(d.count||0)+'</td></tr>';
+      .map(([k])=>'<span class="badge '+(ptColors[k]||'')+'">'+esc(k)+'</span>').join(' ');
+    return '<tr><td><code style="font-size:0.75rem">'+esc(d.mac)+'</code></td><td style="font-size:0.75rem;color:var(--dim)">'+esc(d.first_seen)+'</td><td style="font-size:0.75rem;color:var(--dim)">'+esc(d.last_seen)+'</td><td>'+types+'</td><td style="font-size:0.75rem;color:var(--acc)">'+(d.ssids||[]).slice(0,3).map(esc).join(', ')+'</td><td style="text-align:center">'+esc(d.count||0)+'</td></tr>';
   }).join('');
 }
 setInterval(refreshTracker, 10000);
@@ -1257,4 +1336,10 @@ except Exception as _e:
 if __name__ == '__main__':
     os.makedirs('/var/log/pinapple', exist_ok=True)
     os.makedirs('/etc/pinapple', exist_ok=True)
-    app.run(host='0.0.0.0', port=8080, debug=False)
+    # The dashboard is reachable on every interface it binds to — including
+    # wlan0, the rogue AP that victim devices join. Set PINAPPLE_BIND to the
+    # management IP (e.g. the eth0 address) to keep it off the client network.
+    # Defaults to all interfaces to preserve documented behavior.
+    bind_host = os.environ.get('PINAPPLE_BIND', '0.0.0.0')
+    bind_port = int(os.environ.get('PINAPPLE_PORT', '8080'))
+    app.run(host=bind_host, port=bind_port, debug=False)

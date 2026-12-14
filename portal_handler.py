@@ -13,7 +13,7 @@ def get_client_mac(ip):
                 parts = line.split()
                 if len(parts) >= 4 and parts[0] == ip:
                     return parts[3]
-    except:
+    except Exception:
         pass
     return 'unknown'
 
@@ -39,7 +39,7 @@ def success():
     try:
         with open('/opt/pinapple/portal/success.html') as f:
             return f.read()
-    except:
+    except Exception:
         return '<h1>Connected!</h1>'
 
 if __name__ == '__main__':

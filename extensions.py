@@ -12,7 +12,7 @@ def register_extensions(app):
     import os, json, time, glob, re, subprocess, threading, shutil
     from flask import request, jsonify, Response
     from app import (page, require_auth, service_status, get_clients, get_creds,
-                     get_recon, get_probes, read_hostapd_conf,
+                     get_recon, get_probes, read_hostapd_conf, h,
                      LOG_DIR, BEACON_SSIDS, BEACON_PID, _beacon_proc)
 
     @app.route('/api/sysinfo')
@@ -140,7 +140,10 @@ def register_extensions(app):
         else:
             return jsonify({'ok': False, 'error': 'unknown mode'})
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            # Log to a file, not an unread PIPE — a chatty long-running child
+            # deadlocks once the ~64KB pipe buffer fills with nobody reading.
+            logf = open(os.path.join(LOG_DIR, 'mdk4.log'), 'ab')
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
             _mdk4_proc[0] = proc
             with open(MDK4_PID, 'w') as fh:
                 fh.write(str(proc.pid))
@@ -181,7 +184,9 @@ def register_extensions(app):
                 fh.write(target.replace(':', '') + '\n')
             cmd += ['--filterlist_ap=' + filt, '--filtermode=2']
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            # Log to a file, not an unread PIPE (avoids pipe-buffer deadlock).
+            logf = open(os.path.join(LOG_DIR, 'pmkid.log'), 'ab')
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
             _pmkid_proc[0] = proc
             with open(PMKID_PID, 'w') as fh:
                 fh.write(str(proc.pid))
@@ -285,7 +290,7 @@ def register_extensions(app):
         pmkids = [f for f in loot_list() if f['ext'] == '22000']
 
         def tr(cols):
-            return '<tr>' + ''.join('<td>' + str(c) + '</td>' for c in cols) + '</tr>'
+            return '<tr>' + ''.join('<td>' + h(c) + '</td>' for c in cols) + '</tr>'
 
         cred_rows = ''.join(tr([e.get('timestamp', ''), e.get('client_ip', ''),
             e.get('client_mac', ''), e.get('portal_type', ''),
@@ -320,7 +325,7 @@ def register_extensions(app):
             '</style></head><body>',
             '<h1>PiNAPPLE Audit Report</h1>',
             '<p>Generated: ' + time.strftime('%Y-%m-%d %H:%M:%S') + ' | AP SSID: ' +
-            ap_cfg.get('ssid', '?') + ' | Channel: ' + str(ap_cfg.get('channel', '?')) + '</p>',
+            h(ap_cfg.get('ssid', '?')) + ' | Channel: ' + h(ap_cfg.get('channel', '?')) + '</p>',
             '<div class=stats>',
             '<div class=stat><div class=n>' + str(len(clients)) + '</div>Clients</div>',
             '<div class=stat><div class=n>' + str(len(creds)) + '</div>Credentials</div>',
@@ -391,7 +396,7 @@ def register_extensions(app):
         pool_rows = ''
         for s in pool:
             se = s.replace("'", "\\'").replace('"', '&quot;')
-            pool_rows += ('<tr><td>' + s + '</td><td>'
+            pool_rows += ('<tr><td>' + h(s) + '</td><td>'
                           "<button onclick=\"delPool('" + se + "')\" "
                           'class="btn btn-danger" style="padding:3px 10px;font-size:0.75rem">'
                           '&#10005;</button></td></tr>')
@@ -401,15 +406,15 @@ def register_extensions(app):
         def flist_html(items, ftype, badge):
             if not items:
                 return '<div style="color:var(--dim);font-size:0.8rem">None</div>'
-            h = ''
+            html = ''
             for item in items:
                 ie = item.replace("'", "\\'")
-                h += ('<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">'
-                      '<span class="badge ' + badge + '">' + item + '</span>'
+                html += ('<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">'
+                      '<span class="badge ' + badge + '">' + h(item) + '</span>'
                       "<button onclick=\"delFilter('" + ftype + "','" + ie + "')\" "
                       'style="background:none;border:none;color:var(--red);cursor:pointer">'
                       '&#10005;</button></div>')
-            return h
+            return html
 
         ev_rows = ''
         for e in events:
@@ -417,12 +422,12 @@ def register_extensions(app):
             responded = '&#10003;' if e.get('responded') else ''
             ev_rows += ('<tr>'
                         '<td style="font-size:0.75rem;color:var(--dim)">'
-                        + e.get('ts', '') + '</td>'
+                        + h(e.get('ts', '')) + '</td>'
                         '<td><span class="badge ' + bc + '">'
-                        + e.get('event', '') + '</span></td>'
+                        + h(e.get('event', '')) + '</span></td>'
                         '<td><code style="font-size:0.75rem">'
-                        + e.get('mac', '') + '</code></td>'
-                        '<td style="color:var(--acc)">' + e.get('ssid', '') + '</td>'
+                        + h(e.get('mac', '')) + '</code></td>'
+                        '<td style="color:var(--acc)">' + h(e.get('ssid', '')) + '</td>'
                         '<td style="text-align:center">' + responded + '</td></tr>')
         if not ev_rows:
             ev_rows = ('<tr><td colspan=5 style="text-align:center;color:var(--dim)">'
@@ -550,7 +555,7 @@ def register_extensions(app):
               'const r=await fetch("/api/pineap/ssid-pool");const d=await r.json();'
               'const tb=document.getElementById("pool-tbody");'
               'if(!d.ssids.length){tb.innerHTML="<tr><td colspan=2>Empty</td></tr>";return;}'
-              'tb.innerHTML=d.ssids.map(s=>"<tr><td>"+s+"</td><td>"'
+              'tb.innerHTML=d.ssids.map(s=>"<tr><td>"+esc(s)+"</td><td>"'
               '+"<button onclick=\\"delPool(\'"+s+"\')\\" class=\\"btn btn-danger\\" '
               'style=\\"padding:3px 10px;font-size:0.75rem\\">&#10005;</button></td></tr>").join("");}'
               'async function importProbes(){'
@@ -574,7 +579,7 @@ def register_extensions(app):
               'for(const ft of Object.keys(d)){'
               'const el=document.getElementById(ft.replace(/_/g,"-")+"-list");if(!el)continue;'
               'el.innerHTML=d[ft].map(i=>"<div style=\\"display:flex;gap:6px;margin-bottom:4px\\">"'
-              '+"<span class=\\"badge "+cols[ft]+"\\">"+i+"</span>"'
+              '+"<span class=\\"badge "+cols[ft]+"\\">"+esc(i)+"</span>"'
               '+"<button onclick=\\"delFilter(\'"+ft+"\',\'"+i+"\')\\" '
               'style=\\"background:none;border:none;color:var(--red);cursor:pointer\\">&#10005;</button>"'
               '+"</div>").join("")||"<div style=\\"color:var(--dim)\\">None</div>";}}'
@@ -582,10 +587,10 @@ def register_extensions(app):
               'const d=await(await fetch("/api/pineap/events")).json();'
               'const tb=document.getElementById("events-tbody");'
               'tb.innerHTML=d.map(e=>"<tr>"'
-              '+"<td style=\\"font-size:0.75rem;color:var(--dim)\\">"+e.ts+"</td>"'
-              '+"<td><span class=\\"badge "+(e.event==="probe_req"?"bb":"bg")+"\\">"+e.event+"</span></td>"'
-              '+"<td><code style=\\"font-size:0.75rem\\">"+e.mac+"</code></td>"'
-              '+"<td style=\\"color:var(--acc)\\">"+e.ssid+"</td>"'
+              '+"<td style=\\"font-size:0.75rem;color:var(--dim)\\">"+esc(e.ts)+"</td>"'
+              '+"<td><span class=\\"badge "+(e.event==="probe_req"?"bb":"bg")+"\\">"+esc(e.event)+"</span></td>"'
+              '+"<td><code style=\\"font-size:0.75rem\\">"+esc(e.mac)+"</code></td>"'
+              '+"<td style=\\"color:var(--acc)\\">"+esc(e.ssid)+"</td>"'
               '+"<td style=\\"text-align:center\\">"+(e.responded?"&#10003;":"")+"</td></tr>"'
               ').join("")||"<tr><td colspan=5 style=\\"text-align:center;color:var(--dim)\\">No events</td></tr>";}'
               'setInterval(refreshEvents,5000);'
@@ -609,18 +614,18 @@ def register_extensions(app):
             bc = ext_badge.get(f['ext'], 'br')
             fn = f['name'].replace("'", "\\'")
             row = '<tr>'
-            row += '<td><code style="font-size:0.8rem">'+f['name']+'</code></td>'
-            row += '<td><span class="badge '+bc+'">'+f['ext']+'</span></td>'
+            row += '<td><code style="font-size:0.8rem">'+h(f['name'])+'</code></td>'
+            row += '<td><span class="badge '+bc+'">'+h(f['ext'])+'</span></td>'
             row += '<td style="font-size:0.8rem">'+sz(f['size'])+'</td>'
-            row += '<td style="font-size:0.75rem;color:var(--dim)">'+f['mtime']+'</td>'
+            row += '<td style="font-size:0.75rem;color:var(--dim)">'+h(f['mtime'])+'</td>'
             row += '<td style="white-space:nowrap">'
-            row += '<a href="/api/loot/download/'+f['name']+'" class="btn btn-outline" style="padding:4px 10px;font-size:0.75rem;margin-right:4px">&#8681; Download</a>'
+            row += '<a href="/api/loot/download/'+h(f['name'])+'" class="btn btn-outline" style="padding:4px 10px;font-size:0.75rem;margin-right:4px">&#8681; Download</a>'
             row += '<button onclick="delLoot(\''  + fn + '\')" class="btn btn-danger" style="padding:4px 10px;font-size:0.75rem">&#10005;</button>'
             row += '</td></tr>'
             rows += row
         if not rows:
             rows = '<tr><td colspan=5 style="text-align:center;color:var(--dim)">No loot files yet</td></tr>'
-        pcap_opts = ''.join('<option value="'+f['name']+'">'+f['name']+'</option>'
+        pcap_opts = ''.join('<option value="'+h(f['name'])+'">'+h(f['name'])+'</option>'
                             for f in files if f['ext'] in ('pcap','cap'))
         c = '<div class="sh"><span class="st">Loot Files ('+str(len(files))+')</span>'
         c += '<div style="display:flex;gap:8px">'
@@ -697,16 +702,16 @@ def register_extensions(app):
             rpt    = camp.get('report', '')
             dl = ''
             if rpt:
-                dl = ('<a href="/api/loot/download/' + rpt + '" '
+                dl = ('<a href="/api/loot/download/' + h(rpt) + '" '
                       'class="btn btn-outline" '
                       'style="padding:3px 10px;font-size:0.75rem;margin-right:4px">'
                       '&#128196;</a>')
             camp_rows += ('<tr>'
-                         '<td><code style="font-size:0.8rem">' + cid + '</code></td>'
-                         '<td><span class="badge ' + badge + '">' + ctype + '</span></td>'
-                         '<td style="font-size:0.8rem">' + status + '</td>'
-                         '<td style="font-size:0.75rem;color:var(--dim)">' + started + '</td>'
-                         '<td style="font-size:0.75rem;color:var(--dim)">' + dur + 's</td>'
+                         '<td><code style="font-size:0.8rem">' + h(cid) + '</code></td>'
+                         '<td><span class="badge ' + badge + '">' + h(ctype) + '</span></td>'
+                         '<td style="font-size:0.8rem">' + h(status) + '</td>'
+                         '<td style="font-size:0.75rem;color:var(--dim)">' + h(started) + '</td>'
+                         '<td style="font-size:0.75rem;color:var(--dim)">' + h(dur) + 's</td>'
                          '<td>' + dl
                          + "<button onclick=\"deleteCamp('" + cid + "')\" "
                          + 'class="btn btn-danger" style="padding:3px 10px;font-size:0.75rem">'
