@@ -26,7 +26,7 @@ def sysinfo():
         idle2, total2 = _stat()
         dt = total2 - total1
         info['cpu'] = round((1 - (idle2 - idle1) / dt) * 100, 1) if dt else 0
-    except: info['cpu'] = 0
+    except Exception: info['cpu'] = 0
     try:
         mem = {}
         with open('/proc/meminfo') as f:
@@ -37,23 +37,23 @@ def sysinfo():
         info['ram_pct']      = round((total - avail) / total * 100, 1)
         info['ram_mb']       = (total - avail) // 1024
         info['ram_total_mb'] = total // 1024
-    except: info['ram_pct'] = 0; info['ram_mb'] = 0; info['ram_total_mb'] = 0
+    except Exception: info['ram_pct'] = 0; info['ram_mb'] = 0; info['ram_total_mb'] = 0
     try:
         r = subprocess.run(['df','-BM','/'], capture_output=True, text=True)
         parts = r.stdout.splitlines()[1].split()
         info['disk_pct']  = int(parts[4].replace('%',''))
         info['disk_used'] = parts[2]; info['disk_free'] = parts[3]
-    except: info['disk_pct'] = 0
+    except Exception: info['disk_pct'] = 0
     try:
         info['temp'] = int(open('/sys/class/thermal/thermal_zone0/temp').read().strip()) // 1000
-    except: info['temp'] = 0
+    except Exception: info['temp'] = 0
     return info
 
 def load_lines(path):
     try:
         with open(path) as f:
             return [l.strip() for l in f if l.strip() and not l.startswith('#')]
-    except: return []
+    except Exception: return []
 
 def save_lines(path, entries):
     os.makedirs('/etc/pinapple', exist_ok=True)
@@ -68,7 +68,7 @@ def load_pineap_cfg():
     d = {'mode':'passive','beacon_response':False,'log_probes':True,'auto_add_to_pool':False}
     try:
         with open(PINEAP_CFG) as f: d.update(json.load(f))
-    except: pass
+    except Exception: pass
     return d
 
 def save_pineap_cfg(cfg):
@@ -81,8 +81,8 @@ def get_pineap_events(n=100):
         r = subprocess.run(['tail','-n',str(n),PINEAP_LOG], capture_output=True, text=True)
         for line in r.stdout.splitlines():
             try: events.append(json.loads(line))
-            except: pass
-    except: pass
+            except Exception: pass
+    except Exception: pass
     return list(reversed(events))
 
 def loot_list():
@@ -102,13 +102,13 @@ def _proc_running(proc_ref, pid_file):
         return True, proc_ref[0].pid
     try:
         pid = int(open(pid_file).read().strip()); os.kill(pid, 0); return True, pid
-    except: return False, None
+    except Exception: return False, None
 
 def _kill_proc(proc_ref, pid_file):
     if proc_ref[0] and proc_ref[0].poll() is None:
         proc_ref[0].terminate(); proc_ref[0] = None
     try:
         pid = int(open(pid_file).read().strip()); os.kill(pid, 15)
-    except: pass
+    except Exception: pass
     try: os.remove(pid_file)
-    except: pass
+    except Exception: pass
