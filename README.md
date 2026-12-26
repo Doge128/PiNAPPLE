@@ -1,16 +1,19 @@
 # 🍍 PiNAPPLE
-### A DIY WiFi auditing platform built on a Raspberry Pi 4 — for $30 instead of $200.
+### A DIY WiFi auditing dashboard for the Raspberry Pi 4, built to learn how rogue APs work.
+
+![PiNAPPLE dashboard overview](docs/dashboard.png)
 
 ![Hardware](https://img.shields.io/badge/Hardware-Raspberry%20Pi%204-c51a4a?style=flat-square&logo=raspberry-pi)
 ![OS](https://img.shields.io/badge/OS-Pi%20OS%20Bookworm-darkgreen?style=flat-square)
 ![Python](https://img.shields.io/badge/Backend-Python%20Flask-3776AB?style=flat-square&logo=python)
-![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)
 ![Stardance](https://img.shields.io/badge/Hack%20Club-Stardance%202026-FF6B6B?style=flat-square)
 
 ---
 
 > ⚠️ **For authorized testing, CTF competitions, and home lab use only.**  
 > Never use on networks you don't own or have explicit written permission to test.
+
+> **Project status:** learning project, not a turnkey install. This repo has the Flask dashboard and portal pages. The installer, systemd units, helper scripts, and scanner that ran on my Pi are not in the repo yet, so a fresh clone will not run end to end.
 
 ---
 
@@ -66,7 +69,7 @@ Internet → Router → Your Laptop (WiFi)
           │                             │
    wlan0 BCM43455               wlan1 AR9271
    Rogue AP (10.0.0.1)          Monitor Mode
-   Targets connect here          Passive scanning
+   Test clients connect here     Scanning and testing
 ```
 
 Your laptop shares internet to the Pi over ethernet. Both WiFi interfaces are completely free for auditing. SSH in from your laptop, hit the dashboard from your browser — no separate management network needed.
@@ -108,31 +111,15 @@ Three portal types, switchable from the dashboard:
 
 ### Install
 
-```bash
-# SSH into your Pi
-ssh admin@[pi-ip]
+There is no working installer in this repo yet. See the project status note at the top.
 
-# Clone the repo
-git clone https://github.com/Doge128/PiNAPPLE.git /opt/pinapple
-cd /opt/pinapple
-
-# Run the installer
-sudo bash install.sh
-```
-
-The installer handles everything: package installation, service configuration, iptables rules, and systemd setup.
-
-### Verify
-
-```bash
-pinapple-status
-```
-
-Then hit `http://[pi-ip]:8080` from your browser. Default dashboard login: `admin / pinapple` (change this immediately in Settings).
+The dashboard ships with a default login of `admin / pinapple`. Change it before connecting the Pi to any network.
 
 ---
 
 ## Helper Scripts
+
+These live on my Pi and are not in the repo yet.
 
 | Script | Description |
 |---|---|
@@ -155,6 +142,8 @@ Then hit `http://[pi-ip]:8080` from your browser. Default dashboard login: `admi
 ---
 
 ## Systemd Services
+
+These units are also not in the repo yet.
 
 All services auto-start on boot in dependency order:
 
@@ -212,7 +201,7 @@ This tool is for **authorized security testing only**. You are responsible for e
 
 ## Author
 
-**[@Hackshiz](https://github.com/Doge128)** — cybersec learner, Computer Geek, Outdoor Enthusiest
+**[@Hackshiz](https://github.com/Doge128)** — cybersec learner, Computer Geek, Outdoor Enthusiast
 
 ---
 
